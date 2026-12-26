@@ -1,0 +1,71 @@
+name: Build and publish Ring add-on
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read Supervisor version
+        id: version
+        run: |
+          version=$(sed -n 's/^version: "\([^"]*\)"$/\1/p' ring/config.yaml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ring-addon:test
+          build-args: VERSION=${{ steps.version.outputs.value }}
+      - name: Test MQTT publishing and the patched Ring receiver
+        run: |
+          docker run --rm --network none -v "$PWD/test:/test:ro" --entrypoint node ring-addon:test --test /test/ring-events.test.mjs
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ring-image-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6
+          build-args: VERSION=${{ needs.test.outputs.version }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ needs.test.outputs.version }}
+            ghcr.io/${{ github.repository }}:latest
+          push: true
+      - name: Verify published platforms
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:${{ needs.test.outputs.version }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE" --raw | jq -e '
+            [.manifests[].platform | select(.os == "linux") |
+              .architecture + (if .variant then "/" + .variant else "" end)] |
+            map(sub("^arm64/v8$"; "arm64")) | sort == ["amd64", "arm/v6", "arm/v7", "arm64"]'
